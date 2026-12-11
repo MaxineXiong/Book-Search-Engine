@@ -17,6 +17,10 @@ TRUNCATE_TABLE = """DELETE FROM books"""
 # ...table. This query retrieves every column for all rows.
 VIEW_RECORDS = """SELECT * FROM books"""
 
+# SQL statement to count the records in the 'books' table. Used to decide ...
+# ...whether the table needs to be seeded with the default records.
+COUNT_RECORDS = """SELECT COUNT(*) FROM books"""
+
 # SQL statement to insert a new record into the 'books' table.
 # ...This statement uses placeholders (?, ?, ?, ?) for parameter ...
 # ...substitution. NULL is used for the ID column to utilize ...

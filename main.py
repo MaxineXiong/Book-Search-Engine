@@ -1,9 +1,25 @@
-from tkinter import *
-import customtkinter
+from pathlib import Path
+from tkinter import END, E, W, N, S, StringVar, Listbox, messagebox
 import sqlite3
-import sql_queries
+import sys
+
+import customtkinter
 import pandas as pd
 
+import sql_queries
+
+
+# Resolve asset paths relative to this file so the application works no
+# matter which directory it is launched from (fixes the fragile relative
+# "./assets/..." paths).
+BASE_DIR = Path(__file__).resolve().parent
+DB_PATH = BASE_DIR / "assets" / "books.db"
+CSV_PATH = BASE_DIR / "assets" / "books.csv"
+ICON_PATH = BASE_DIR / "assets" / "books.ico"
+# Columns actually used from the CSV; ignoring any extra/unnamed trailing
+# column (the source file has a trailing comma that pandas would otherwise
+# turn into an "Unnamed: 4" column).
+CSV_COLUMNS = ["title", "author", "rating", "isbn"]
 
 
 class BookSearchEngine:
@@ -16,261 +32,302 @@ class BookSearchEngine:
 
     def __init__(self):
         """Initializes an instance of the BookSearchEngine class"""
-        # Establish a connection to the SQLite database located ...
-        # ...at './assets/books.db'
-        self.conn = sqlite3.connect(database="./assets/books.db")
-        # Create a cursor object from the database connection to ...
-        # ...execute SQL commands
+        # Establish a connection to the SQLite database. The path is resolved
+        # relative to this file so it works from any working directory.
+        try:
+            self.conn = sqlite3.connect(database=str(DB_PATH))
+        except sqlite3.Error as exc:
+            messagebox.showerror(
+                "Database Error",
+                f"Could not open the book database at:\n{DB_PATH}\n\n{exc}",
+            )
+            sys.exit(1)
+        # Create a cursor object from the database connection to execute SQL
+        # commands, and make sure the schema itself is persisted.
         self.cur = self.conn.cursor()
-        # Execute the SQL command to create the 'books' table if it ...
-        # ...does not already exist
         self.cur.execute(sql_queries.CREATE_TABLE)
-        # Assign None to selected_row as its default value
+        self.conn.commit()
+        # No row is selected by default.
         self.selected_row = None
+        # The records currently shown in the list box. This is kept in sync
+        # with the list box so a selected display row can be mapped back to
+        # the underlying database record (including its ID), instead of
+        # parsing the rendered text.
+        self.current_records = []
 
+    def seed_if_empty(self):
+        """Loads the default records from the CSV file only when the books
+        table is empty. This replaces the old behaviour of wiping and
+        reloading the database on every start, which discarded all user
+        changes."""
+        self.cur.execute(sql_queries.COUNT_RECORDS)
+        if self.cur.fetchone()[0] == 0:
+            self.reset()
 
     def reset(self):
         """Method to reset the book database to a predefined state. It clears
         all existing records in the 'books' table and then populates it with
-        the data from the CSV file.
+        the data from the CSV file. The changes are committed to the database.
         """
-        # Execute the SQL command to delete all records in ...
-        # ...the 'books' table
+        # Execute the SQL command to delete all records in the 'books' table
         self.cur.execute(sql_queries.TRUNCATE_TABLE)
-        # Read book data from the CSV file into a pandas DataFrame
-        books_df = pd.read_csv("./assets/books.csv")
-        # Iterate over each row in the DataFrame and insert it into ...
-        # ...the 'books' table
-        for row_id in range(len(books_df)):
-            row = books_df.loc[row_id]
-            self.cur.execute(sql_queries.INSERT_RECORD,(row["title"],
-                                                        row["author"],
-                                                        row["rating"],
-                                                        row["isbn"]))
+        # Read book data from the CSV file into a pandas DataFrame, using only
+        # the columns we care about.
+        try:
+            books_df = pd.read_csv(CSV_PATH, usecols=CSV_COLUMNS)
+        except FileNotFoundError:
+            messagebox.showerror(
+                "Missing File", f"Could not find the book data file:\n{CSV_PATH}"
+            )
+            self.conn.rollback()
+            return
+        # Coerce the rating column to numeric so that any malformed rows (for
+        # example author names containing commas) become NULL instead of
+        # writing non-numeric text into the Rating column.
+        books_df["rating"] = pd.to_numeric(books_df["rating"], errors="coerce")
+        # Build the records to insert, converting missing ratings to None.
+        records = []
+        for _, row in books_df.iterrows():
+            rating = None if pd.isna(row["rating"]) else float(row["rating"])
+            records.append((row["title"], row["author"], rating, row["isbn"]))
+        # Insert the records and commit them to the database.
+        try:
+            self.cur.executemany(sql_queries.INSERT_RECORD, records)
+            self.conn.commit()
+        except sqlite3.Error as exc:
+            self.conn.rollback()
+            messagebox.showerror(
+                "Database Error", f"Could not load the book data:\n{exc}"
+            )
 
+    def _format_record(self, record):
+        """Formats a database record as a readable single line for the list
+        box, instead of dumping the raw tuple (which looked ugly and made the
+        stored value depend on Tkinter version behaviour)."""
+        _id, title, author, rating, isbn = record
+        title = "" if title is None else str(title)
+        author = "" if author is None else str(author)
+        rating_text = "N/A" if rating is None else str(rating)
+        isbn_text = "" if isbn is None else str(isbn)
+        return f"{title}  |  {author}  |  Rating: {rating_text}  |  ISBN: {isbn_text}"
+
+    def _display_records(self, records):
+        """Replaces the list box contents with the given records, keeping an
+        internal copy so selections can be mapped back to database rows."""
+        self.clear_list_box()
+        self.current_records = records
+        for record in records:
+            self.list_box.insert(END, self._format_record(record))
 
     def view_all_records(self):
         """Method to retrieve and display all book records from the database
-        in the GUI list box.
-        """
-        # Clear the list box
-        self.clear_list_box()
-        # Execute the SQL command to query all book records available ...
-        # ...in the database
+        in the GUI list box."""
         self.cur.execute(sql_queries.VIEW_RECORDS)
-        # Retrieve the records from the query result
-        records = self.cur.fetchall()
-        # Iterate over each record to insert them into the list box
-        for record in records:
-            self.list_box.insert(END, record)
-
+        self._display_records(self.cur.fetchall())
 
     def search_records(self):
         """Method to search the book records in the database based on the
-        user input in the GUI entry fields.
-        The search is dynamic, allowing for partial and case-insensitive
-        matches.
+        user input in the GUI entry fields. Title, author and ISBN matches are
+        partial and case-insensitive; rating supports partial numeric matches
+        (for example '4.5' matches '4.56'). When no criteria are provided, all
+        records are displayed rather than leaving the list box empty.
         """
-        # Clear the list box to prepare for search results
-        self.clear_list_box()
-
         # Retrieve user input values from GUI entry fields
-        title = self.title.get()
-        author = self.author.get()
-        rating = self.rating.get()
-        isbn = self.isbn.get()
+        title = self.title.get().strip()
+        author = self.author.get().strip()
+        rating = self.rating.get().strip()
+        isbn = self.isbn.get().strip()
 
-        # Initiate empty lists for SQL query conditions and ...
-        # ...corresponding values
-        list_entry_values = []
+        # Initiate empty lists for SQL query conditions and values
         list_conditions = []
+        list_entry_values = []
 
-        # Append the SQL query condition and value for Title to ...
-        # ...corresponding lists if the title entry field is not empty
-        if title.strip():
+        if title:
             list_conditions.append("LOWER(title) LIKE ?")
-            list_entry_values.append(f"%{title}%")
-
-        # Append the SQL query condition and value for Author to ...
-        # ...corresponding lists if the author entry field is not empty
-        if author.strip():
+            list_entry_values.append(f"%{title.lower()}%")
+        if author:
             list_conditions.append("LOWER(author) LIKE ?")
-            list_entry_values.append(f"%{author}%")
+            list_entry_values.append(f"%{author.lower()}%")
+        if rating:
+            # Match on the rating text so partial values work (e.g. '4.5').
+            list_conditions.append("CAST(rating AS TEXT) LIKE ?")
+            list_entry_values.append(f"%{rating}%")
+        if isbn:
+            list_conditions.append("LOWER(isbn) LIKE ?")
+            list_entry_values.append(f"%{isbn.lower()}%")
 
-        # Append the SQL query condition and value for Rating to ...
-        # ...corresponding lists if the rating entry field is not empty
-        if rating.strip():
-            list_conditions.append("rating = ?")
-            list_entry_values.append(rating)
+        # Build and run the query, or fall back to showing everything when no
+        # criteria were entered.
+        if list_conditions:
+            query = "SELECT * FROM books WHERE " + " AND ".join(list_conditions)
+            self.cur.execute(query, tuple(list_entry_values))
+        else:
+            self.cur.execute(sql_queries.VIEW_RECORDS)
+        self._display_records(self.cur.fetchall())
 
-        # Append the SQL query condition and value for ISBN to ...
-        # ...corresponding lists if the isbn entry field is not empty
-        if isbn.strip():
-            list_conditions.append("isbn LIKE ?")
-            list_entry_values.append(f"%{isbn}%")
+    def _collect_record(self):
+        """Reads and validates the entry fields. Returns a
+        (title, author, rating, isbn) tuple, or None when the input is
+        invalid (so callers can abort without touching the database)."""
+        title = self.title.get().strip()
+        author = self.author.get().strip()
+        rating_text = self.rating.get().strip()
+        isbn = self.isbn.get().strip()
 
-        # Check if there are any conditions set
-        if list_entry_values:
-            # If so, form the full SQL query using the conditions
-            query = "SELECT * FROM books WHERE " \
-                    + " AND ".join(list_conditions)
-            # Convert the list of entry values to tuple
-            tuple_entry_values = tuple(list_entry_values)
-            # Execute the SQL command to search the book records ...
-            # ...in the database that match the user input
-            self.cur.execute(query, tuple_entry_values)
-            # Retrieve the records from the query result
-            records = self.cur.fetchall()
-            # Iterate over each record to insert them into the list box
-            for record in records:
-                self.list_box.insert(END, record)
-
+        if not title:
+            messagebox.showwarning(
+                "Missing Title", "Please provide at least a book title."
+            )
+            return None
+        rating = None
+        if rating_text:
+            try:
+                rating = float(rating_text)
+            except ValueError:
+                messagebox.showwarning(
+                    "Invalid Rating",
+                    "Rating must be a number, for example 4.56.",
+                )
+                return None
+        return (title, author, rating, isbn)
 
     def add_record(self):
-        """Method to add a new book record to the database using the
-        data entered by the user in the GUI input fields.
-        """
-        # Collect the data from entry fields
-        new_record = (
-            self.title.get(),
-            self.author.get(),
-            self.rating.get(),
-            self.isbn.get(),
-        )
-        # Execute the SQL command to add a new record to the database
-        self.cur.execute(sql_queries.INSERT_RECORD,new_record)
-        # Clear the list box
-        self.clear_list_box()
-        # Display confirmation message and details of the added record in ...
-        # ...the list box
-        self.list_box.insert(
-            END,
-            "The following record has successfully been added:",
-        )
-        self.list_box.insert(END, new_record)
-        # Disable the list box to prevent further interactions
-        self.list_box.config(state=DISABLED)
-
+        """Method to add a new book record to the database using the data
+        entered by the user in the GUI input fields."""
+        record = self._collect_record()
+        if record is None:
+            return
+        # Execute the SQL command to add the record, then commit it so the
+        # change is actually persisted to the database file.
+        try:
+            self.cur.execute(sql_queries.INSERT_RECORD, record)
+            self.conn.commit()
+        except sqlite3.Error as exc:
+            self.conn.rollback()
+            messagebox.showerror(
+                "Database Error", f"Could not add the record:\n{exc}"
+            )
+            return
+        # Clear the input fields and refresh the displayed records.
+        self.clear_all_entries()
+        self.view_all_records()
+        messagebox.showinfo("Book Added", "The record has been added successfully.")
 
     def update_record(self):
         """Method to update the currently selected book record in the
         database with the new data entered by the user in the GUI input
-        fields.
-        """
-        # Check if any item in the list box has been selected
-        if self.selected_row is not None:
-            # Collect updated data from input fields
-            updated_record = [
-                self.title.get(),
-                self.author.get(),
-                self.rating.get(),
-                self.isbn.get(),
-            ]
-            # Execute the SQL command to update the selected record ...
-            # ...in the database with the new data
+        fields."""
+        if self.selected_row is None:
+            messagebox.showwarning(
+                "No Selection",
+                "Please select a record in the list before updating.",
+            )
+            return
+        record = self._collect_record()
+        if record is None:
+            return
+        title, author, rating, isbn = record
+        book_id = self.selected_row[0]
+        # Update the selected record by its ID, then commit.
+        try:
             self.cur.execute(
                 sql_queries.UPDATE_RECORD,
-                tuple(updated_record + [self.selected_row[0]]),
+                (title, author, rating, isbn, book_id),
             )
-            # Clear the list box
-            self.list_box.delete(0, END)
-            # Display confirmation message and details of the updated ...
-            # ...record in the list box
-            self.list_box.insert(
-                END,
-                "The following record has been updated:",
+            self.conn.commit()
+        except sqlite3.Error as exc:
+            self.conn.rollback()
+            messagebox.showerror(
+                "Database Error", f"Could not update the record:\n{exc}"
             )
-            self.list_box.insert(
-                END,
-                tuple([self.selected_row[0]] + updated_record),
-            )
-            # Reset the selected_row variable to the default None
-            self.selected_row = None
-            # Disable the list box to prevent further interactions
-            self.list_box.config(state=DISABLED)
-
+            return
+        # Reset the selection, clear the fields and refresh the display.
+        self.selected_row = None
+        self.clear_all_entries()
+        self.view_all_records()
+        messagebox.showinfo(
+            "Book Updated", "The record has been updated successfully."
+        )
 
     def delete_record(self):
-        """Method to delete the currently selected book record from
-        the database and updates the GUI to reflect the change.
-        """
-        # Check if any item in the list box has been selected
-        if self.selected_row:
-            # Execute the SQL command to delete the selected record ...
-            # ...from the database
-            self.cur.execute(
-                sql_queries.DELETE_RECORD,(self.selected_row[0],))
-            # Clear the list box to remove any existing data
-            self.list_box.delete(0, END)
-            # Inform the user which record was deleted by displaying ...
-            # ...the record details in the list box
-            self.list_box.insert(
-                END,
-                "The following record has been deleted:",
+        """Method to delete the currently selected book record from the
+        database and updates the GUI to reflect the change."""
+        if self.selected_row is None:
+            messagebox.showwarning(
+                "No Selection",
+                "Please select a record in the list before deleting.",
             )
-            self.list_box.insert(END, self.selected_row)
-            # Reset the selected_row variable to the default None
-            self.selected_row = None
-            # Disable the list box to prevent further interactions
-            self.list_box.config(state=DISABLED)
-
+            return
+        # Deleting is destructive, so confirm with the user first.
+        if not messagebox.askyesno(
+            "Confirm Delete",
+            "Are you sure you want to delete the selected record?",
+        ):
+            return
+        book_id = self.selected_row[0]
+        try:
+            self.cur.execute(sql_queries.DELETE_RECORD, (book_id,))
+            self.conn.commit()
+        except sqlite3.Error as exc:
+            self.conn.rollback()
+            messagebox.showerror(
+                "Database Error", f"Could not delete the record:\n{exc}"
+            )
+            return
+        # Reset the selection, clear the fields and refresh the display.
+        self.selected_row = None
+        self.clear_all_entries()
+        self.view_all_records()
+        messagebox.showinfo(
+            "Book Deleted", "The record has been deleted successfully."
+        )
 
     def clear(self):
-        """Method to clear both the list box and all entry fields
-        in the GUI.
+        """Method to clear both the list box and all entry fields in the GUI.
         """
         # Clear all entry fields in the GUI
         self.clear_all_entries()
-        # Clear all items in the list box and reset its state ...
-        # ...back to NORMAL
+        # Clear all items in the list box and reset the selection state
         self.clear_list_box()
 
-
     def get_selected_row(self, event):
-        """Event method to handle the selection of a row in the list
-        box component. When a row is selected, this method is triggered
-        to update the entry fields with the data from the selected row
-        to allow viewing or updating.
-        """
-        # Check if any item in the list box has been selected
-        if self.list_box.curselection():
-            # Retrieve the index of the currently selected item ...
-            # ...in the list box
-            selected_index = self.list_box.curselection()[0]
-            # Retrieve the data tuple for the selected item through ...
-            # ...its index
-            self.selected_row = self.list_box.get(selected_index)
-            # Clear all entry values
-            self.clear_all_entries()
-            # Input data from the selected row into each corresponding ...
-            # ...entry field
-            self.title_entry.insert(END, self.selected_row[1])
-            self.author_entry.insert(END, self.selected_row[2])
-            self.rating_entry.insert(END, self.selected_row[3])
-            self.ISBN_entry.insert(END, self.selected_row[4])
-
+        """Event method to handle the selection of a row in the list box
+        component. The selected display row is mapped back to its database
+        record via the internal record list, and the entry fields are filled
+        with its data so it can be viewed or updated."""
+        selection = self.list_box.curselection()
+        if not selection:
+            return
+        index = selection[0]
+        if index >= len(self.current_records):
+            return
+        # Use the stored database record (which includes the ID) rather than
+        # parsing the rendered list box text.
+        self.selected_row = self.current_records[index]
+        _id, title, author, rating, isbn = self.selected_row
+        # Input data from the selected record into each corresponding field.
+        self.clear_all_entries()
+        self.title.set("" if title is None else str(title))
+        self.author.set("" if author is None else str(author))
+        self.rating.set("" if rating is None else str(rating))
+        self.isbn.set("" if isbn is None else str(isbn))
 
     def clear_list_box(self):
-        """Method to clear all the contents of the list box and reset its state
-        to NORMAL.
-        """
-        # Reset the state of list box to NORMAL to ensure the items ...
-        # ...can be selected
-        self.list_box.config(state=NORMAL)
+        """Method to clear all the contents of the list box and reset the
+        selection state."""
         # Clear all items from the list box
         self.list_box.delete(0, END)
-        # Reset the selected_row to the default None
+        # Reset the selection state
         self.selected_row = None
-
+        self.current_records = []
 
     def clear_all_entries(self):
         """Method to clear all the entry fields."""
         # Clear the title, author, rating and isbn entry fields
-        self.title_entry.delete(0, END)
-        self.author_entry.delete(0, END)
-        self.rating_entry.delete(0, END)
-        self.ISBN_entry.delete(0, END)
-
+        self.title.set("")
+        self.author.set("")
+        self.rating.set("")
+        self.isbn.set("")
 
     def run(self):
         """Method to run the main GUI for the Book Search Engine application.
@@ -286,8 +343,11 @@ class BookSearchEngine:
         window.title("Book Search Engine")
         # Set the size of the window
         window.geometry("700x610")
-        # Set the window icon
-        window.iconbitmap("./assets/books.ico")
+        # Set the window icon (skip silently if the icon file is unavailable)
+        try:
+            window.iconbitmap(str(ICON_PATH))
+        except Exception:
+            pass
         # Set dark mode
         customtkinter.set_appearance_mode("dark")
         # Set default color theme
@@ -310,7 +370,7 @@ class BookSearchEngine:
         title_label.grid(row=0, column=0, padx=10, sticky=E)
 
         # Create a StringVar object to store the Title input text
-        self.title = StringVar()
+        self.title = StringVar(master=window)
         # Create an entry field for title with custom styling
         self.title_entry = customtkinter.CTkEntry(
             master=frame_entries,
@@ -335,7 +395,7 @@ class BookSearchEngine:
         author_label.grid(row=0, column=2, padx=10, sticky=E)
 
         # Create a StringVar object to store the Author input text
-        self.author = StringVar()
+        self.author = StringVar(master=window)
         # Create an entry field for author with custom styling
         self.author_entry = customtkinter.CTkEntry(
             master=frame_entries,
@@ -360,7 +420,7 @@ class BookSearchEngine:
         rating_label.grid(row=1, column=0, padx=10, sticky=E)
 
         # Create a StringVar object to store the Rating input text
-        self.rating = StringVar()
+        self.rating = StringVar(master=window)
         # Create an entry field for rating with custom styling
         self.rating_entry = customtkinter.CTkEntry(
             master=frame_entries,
@@ -385,7 +445,7 @@ class BookSearchEngine:
         ISBN_label.grid(row=1, column=2, padx=10, sticky=E)
 
         # Create a StringVar object to store the ISBN input text
-        self.isbn = StringVar()
+        self.isbn = StringVar(master=window)
         # Create an entry field for ISBN with custom styling
         self.ISBN_entry = customtkinter.CTkEntry(
             master=frame_entries,
@@ -471,7 +531,7 @@ class BookSearchEngine:
         # Position the button appropriately inside the second frame
         search_button.grid(row=1, column=2, padx=10)
 
-        # Set up a button that adds a new record to the database
+        # Set up a button that adds a new book record to the database
         add_button = customtkinter.CTkButton(
             master=frame_data_mgmt,
             text="Add",
@@ -483,7 +543,7 @@ class BookSearchEngine:
         # Position the button appropriately inside the second frame
         add_button.grid(row=2, column=2, padx=10)
 
-        # Set up a button that updates an existing record
+        # Set up a button that updates an existing book record
         update_button = customtkinter.CTkButton(
             master=frame_data_mgmt,
             text="Update",
@@ -521,19 +581,21 @@ class BookSearchEngine:
         clear_button.grid(row=5, column=2, padx=10)
 
         # Start the tkinter event loop, which keeps the application ...
-        # ...running and handles user interactions
-        window.mainloop()
-
-        # Close the database connection when the application is closed
-        self.conn.close()
-
+        # ...running and handles user interactions. The database connection
+        # ...is closed afterwards (or if the loop raises) via finally.
+        try:
+            window.mainloop()
+        finally:
+            # Close the database connection when the application is closed
+            self.conn.close()
 
 
 # Check if this script is being run directly (and not imported as a module)
 if __name__ == "__main__":
     # Instantiate the book search engine application
     engine = BookSearchEngine()
-    # Reset the database to a default state with initial data
-    engine.reset()
+    # Seed the database with default data only if it is empty, so user
+    # changes are preserved across restarts.
+    engine.seed_if_empty()
     # Start the GUI and the application's event loop
     engine.run()
