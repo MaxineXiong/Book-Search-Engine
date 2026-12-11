@@ -1,10 +1,13 @@
+# Runtime dependencies for the Book Search Engine.
+#
+# Notes:
+#   - pyspark was removed: it is never imported by main.py / sql_queries.py,
+#     it requires a Java runtime, and its old pin has no wheels for modern
+#     Python / ARM64.
+#   - numpy / pandas pins were updated so prebuilt wheels are available on
+#     current Python (3.14) and Windows ARM64 (no compiler needed).
+#   - The transitive dependencies (darkdetect, packaging, python-dateutil,
+#     tzdata, ...) are pulled in automatically by pip from the pins below.
 customtkinter==5.2.2
-darkdetect==0.8.0
-numpy==1.26.4
-packaging==24.1
-pandas==2.2.2
-pyspark==3.3.2
-python-dateutil==2.9.0.post0
-pytz==2024.1
-six==1.16.0
-tzdata==2024.1
+numpy==2.5.5
+pandas==3.1.2
